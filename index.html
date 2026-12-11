@@ -112,7 +112,53 @@ details .kv{margin-top:8px}
   <main id="app"></main>
 </div>
 
-<script>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {getAuth,onAuthStateChanged,signInAnonymously,signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,updatePassword} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {getFirestore,collection as fcol,doc as fdoc,setDoc,updateDoc,deleteDoc,getDoc,onSnapshot as fsnap,writeBatch,arrayUnion,arrayRemove} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// ---- Firebase-Projekt (öffentliche Konfiguration, kein Geheimnis) ----
+var FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCLoDbyzzUJJ7xR1JPP0OZAX_ff-tLf9_M",
+  authDomain: "baumaschinenvermietung-fcd94.firebaseapp.com",
+  projectId: "baumaschinenvermietung-fcd94",
+  storageBucket: "baumaschinenvermietung-fcd94.firebasestorage.app",
+  messagingSenderId: "599086455356",
+  appId: "1:599086455356:web:502f784573bcfe9a9e8139"
+};
+var fbApp = null, auth = null, fs = null, app2 = null, unsubs = [], fbUser = null;
+
+// Kleine Schicht, damit der Rest der Seite einfach collection/doc benutzen kann
+function makeDb(){
+  return {collection:function(n){return {
+    onSnapshot:function(next,err){return fsnap(fcol(fs,n),function(sn){next({docs:sn.docs.map(function(d){return {id:d.id,data:function(){return d.data()}}})})},err||function(){})},
+    doc:function(id){var r=fdoc(fs,n,id);return {set:function(d){return setDoc(r,d)},update:function(d){return updateDoc(r,d)},delete:function(){return deleteDoc(r)}}}
+  }}};
+}
+// Fotos und Dokumente werden verkleinert in Firestore gespeichert (Sammlung "files")
+function makeAssets(){
+  return {upload:function(blob){return new Promise(function(res,rej){
+    if(blob.size>650000){rej(new Error("Datei zu groß (höchstens 650 KB). Bitte ein Foto verwenden oder die PDF verkleinern."));return}
+    var rd=new FileReader();
+    rd.onload=function(){var id="f"+Date.now()+Math.random().toString(36).slice(2,8);
+      setDoc(fdoc(fs,"files",id),{ct:blob.type||"application/octet-stream",data:rd.result,ts:Date.now(),by:myName||null}).then(function(){res({id:id,url:"",sizeBytes:blob.size,contentType:blob.type||""})},rej)};
+    rd.onerror=function(){rej(new Error("Datei nicht lesbar"))};
+    rd.readAsDataURL(blob)})}};
+}
+var fileCache={};
+function getFileUrl(id){
+  if(!fileCache[id])fileCache[id]=getDoc(fdoc(fs,"files",id)).then(function(sn){
+    var d=sn.data();if(!d)throw new Error("fehlt");
+    var p=d.data.split(","),bin=atob(p[1]),u8=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([u8],{type:d.ct}))});
+  return fileCache[id];
+}
+function hydrate(){document.querySelectorAll("[data-fid]:not([data-h])").forEach(function(el){
+  el.setAttribute("data-h","1");
+  getFileUrl(el.getAttribute("data-fid")).then(function(u){if(el.tagName==="IMG")el.src=u;else el.href=u}).catch(function(){el.setAttribute("data-h","")})})}
+new MutationObserver(hydrate).observe(document.getElementById("app"),{childList:true,subtree:true});
+
+
 // ---- Anpassen: Firmendaten ----
 var FIRMA = {
   name: "VE-LOG GmbH",
@@ -140,7 +186,7 @@ function flagsOf(chk){var f=[];chkItems().forEach(function(i){var v=chk&&chk[i[0
 
 var DOKTYPEN=["TÜV","UVV","Versicherung","Zulassung / Fahrzeugschein","Betriebsanleitung","Konformitätserklärung","Mietvertrag / Lieferschein","Wartung / Reparatur","Sonstiges"];
 var db = null, assets = null, uid = null, authState = "loading", staffOk = true;
-var staffSession = null, staffList = {}, adminOk = false, nextHash = "home", fails = 0, lockUntil = 0;
+var diag = "", staffSession = null, staffList = {}, adminOk = false, nextHash = "home", fails = 0, lockUntil = 0;
 function saveSession(n){try{if(n)sessionStorage.setItem("ve_staff",n);else sessionStorage.removeItem("ve_staff")}catch(e){}}
 function loadSession(){try{return sessionStorage.getItem("ve_staff")}catch(e){return null}}
 function sha(t){return crypto.subtle.digest("SHA-256",new TextEncoder().encode(t)).then(function(b){return Array.from(new Uint8Array(b)).map(function(x){return x.toString(16).padStart(2,"0")}).join("")})}
@@ -151,14 +197,14 @@ function dfmt(s){var p=String(s||"").split("-");return p.length===3?p[2]+"."+p[1
 function docHtml(d){
   var st=dstate(d),isImg=(d.ct||"").indexOf("image/")===0;
   return '<div class="log"><div class="meta"><span class="pill">'+esc(d.type)+'</span><b>'+esc(d.title||d.type)+'</b>'+(st?'<span class="pill s-'+(st==="over"?"werkstatt":(st==="soon"?"vermietet":"verfuegbar"))+'">'+(st==="over"?"Abgelaufen":(st==="soon"?"Läuft bald ab":"Gültig"))+' · '+esc(dfmt(d.until))+'</span>':'')+'</div>'
-   +'<div class="meta"><a href="/_blob/'+esc(d.file)+'" target="_blank" rel="noopener">'+(isImg?'<img class="sigimg" style="height:72px;background:none" alt="Dokument" src="/_blob/'+esc(d.file)+'">':'Dokument öffnen')+'</a><span class="mono" style="color:var(--muted)">hochgeladen '+esc(fmt(d.ts))+'</span><button class="btn ghost" type="button" data-deldoc="'+esc(d.did)+'" style="min-height:36px;padding:4px 10px">Löschen</button></div></div>';
+   +'<div class="meta"><a data-fid="'+esc(d.file)+'" target="_blank" rel="noopener">'+(isImg?'<img class="sigimg" style="height:72px;background:none" alt="Dokument" data-fid="'+esc(d.file)+'">':'Dokument öffnen')+'</a><span class="mono" style="color:var(--muted)">hochgeladen '+esc(fmt(d.ts))+'</span><button class="btn ghost" type="button" data-deldoc="'+esc(d.did)+'" style="min-height:36px;padding:4px 10px">Löschen</button></div></div>';
 }
 function machineDocs(id){return docs.filter(function(d){return d.machineId===id}).sort(function(a,b){return (a.until||"9999").localeCompare(b.until||"9999")})}
 function fristen(id){var o=0,s=0;machineDocs(id).forEach(function(d){var x=dstate(d);if(x==="over")o++;else if(x==="soon")s++});return o?'<span class="s-werkstatt"><b>'+o+' abgelaufen</b></span>':(s?'<span class="s-vermietet"><b>'+s+' bald fällig</b></span>':(machineDocs(id).length?'<span class="s-verfuegbar">ok</span>':'–'))}
 function fillDocs(id){
   var e=document.getElementById("dl");if(e){var ds=machineDocs(id);e.innerHTML=ds.length?ds.map(docHtml).join(""):'<div class="note">Noch keine Dokumente. Unten TÜV, UVV, Versicherung oder andere Unterlagen hochladen.</div>'}
   var g=document.getElementById("gal");if(g){var ph=[];logs.forEach(function(l){if(l.machineId===id&&l.photos)l.photos.forEach(function(p){ph.push({p:p,ts:l.ts,k:l.kind,c:l.customer})})});
-    g.innerHTML=ph.length?ph.map(function(x){return '<a href="/_blob/'+esc(x.p)+'" target="_blank" rel="noopener" title="'+esc(ART[x.k]||"")+' '+esc(fmt(x.ts))+(x.c?' · '+esc(x.c):'')+'"><img loading="lazy" alt="Foto '+esc(fmt(x.ts))+'" src="/_blob/'+esc(x.p)+'"></a>'}).join(""):'<div class="note">Noch keine Fotos aus früheren Mieten.</div>'}
+    g.innerHTML=ph.length?ph.map(function(x){return '<a data-fid="'+esc(x.p)+'" target="_blank" rel="noopener" title="'+esc(ART[x.k]||"")+' '+esc(fmt(x.ts))+(x.c?' · '+esc(x.c):'')+'"><img loading="lazy" alt="Foto '+esc(fmt(x.ts))+'" data-fid="'+esc(x.p)+'"></a>'}).join(""):'<div class="note">Noch keine Fotos aus früheren Mieten.</div>'}
 }
 var loaded = {m:false, l:false, g:false, s:false}, loadErr = "";
 var filter = {q:"", status:"", kat:""};
@@ -169,7 +215,7 @@ function fmt(ts){try{return new Date(ts).toLocaleString("de-DE",{dateStyle:"shor
 function num(v){var n=parseFloat(String(v).replace(",","."));return isFinite(n)?n:null}
 function baseUrl(){return location.href.split("#")[0]}
 function lastLog(id){for(var i=0;i<logs.length;i++){if(logs[i].machineId===id)return logs[i]}return null}
-function route(){var h=location.hash.replace(/^#/,"");if(h.indexOf("m-")===0)return {v:"m",id:h.slice(2)};if(h.indexOf("q-")===0)return {v:"q",id:h.slice(2)};if(h.indexOf("g-")===0)return {v:"g",id:h.slice(2)};if(h==="uebersicht")return {v:"ueb"};if(h==="home")return {v:"home"};if(h==="anmelden")return {v:"anmelden"};if(h==="mitarbeiter")return {v:"mit"};if(h==="suche")return {v:"suche"};return {v:"start"}}
+function route(){var h=location.hash.replace(/^#/,"");if(h.indexOf("m-")===0)return {v:"m",id:h.slice(2)};if(h.indexOf("q-")===0)return {v:"q",id:h.slice(2)};if(h.indexOf("g-")===0)return {v:"g",id:h.slice(2)};if(h==="uebersicht")return {v:"ueb"};if(h==="home")return {v:"home"};if(h==="anmelden")return {v:"anmelden"};if(h==="einrichtung")return {v:"einr"};if(h==="mitarbeiter")return {v:"mit"};if(h==="suche")return {v:"suche"};return {v:"start"}}
 function pill(s){return '<span class="pill s-'+esc(s)+'">'+esc(STATUS[s]||s)+'</span>'}
 
 // ---- Rendering ----
@@ -181,13 +227,18 @@ function render(){
     var rb=document.getElementById("relogin");if(rb)rb.onclick=function(){location.reload()};
     return;
   }
+  if((r.v==="q"||r.v==="g"||r.v==="suche")&&!fbUser){
+    document.querySelector("nav").hidden=true;var ap2=document.getElementById("app");ap2.dataset.view="anon";
+    if(anonErr){ap2.innerHTML='<a href="#">← Zurück</a><div class="note">'+esc(anonErr)+'</div>'}else{ensureAnon();ap2.innerHTML=loginCard("loading")}
+    return;
+  }
   if((r.v==="ueb"||r.v==="m"||r.v==="home")&&!staffSession){nextHash=location.hash.replace(/^#/,"")||"home";location.hash="anmelden";return}
   if(r.v==="mit"&&!adminOk){location.hash="";return}
   document.querySelector("nav").hidden=false;
   document.getElementById("n-mit").hidden=!adminOk;document.getElementById("n-out").hidden=!staffSession;
   document.getElementById("n-start").setAttribute("aria-current",r.v==="home"?"page":"false");
   document.getElementById("n-ueb").setAttribute("aria-current",(r.v==="ueb"||r.v==="m")?"page":"false");
-  document.querySelector("nav").hidden=(r.v==="q"||r.v==="g"||r.v==="start"||r.v==="suche"||r.v==="anmelden");
+  document.querySelector("nav").hidden=(r.v==="q"||r.v==="g"||r.v==="start"||r.v==="suche"||r.v==="anmelden"||r.v==="einr");
   var app=document.getElementById("app");
   // Eingaben beim Tippen nicht verlieren: Formular nur neu bauen, wenn die Ansicht wechselt
   if(r.v==="m" && app.dataset.view==="m:"+r.id && document.getElementById("logform")){updateMachineDynamic(r.id);return}
@@ -196,6 +247,7 @@ function render(){
   else if(r.v==="home"){app.innerHTML=homeView();bindStart()}
   else if(r.v==="suche"){app.innerHTML=sucheView();bindStart()}
   else if(r.v==="anmelden"){app.innerHTML=anmeldenView();bindAnmelden()}
+  else if(r.v==="einr"){app.innerHTML=einrView();bindEinr()}
   else if(r.v==="mit"){app.innerHTML=mitView();bindMit()}
   else if(r.v==="q")app.innerHTML=qView(r.id);
   else if(r.v==="g")app.innerHTML=gView(r.id);
@@ -209,13 +261,14 @@ function loginCard(state){
   if(state==="loading")return '<section style="max-width:460px;margin:8vh auto 0;display:flex;flex-direction:column;gap:18px">'+img+'<h1 style="font-size:2.4rem">Anmeldung</h1><p style="color:var(--muted);margin:0">Anmeldung wird geprüft …</p></section>';
   return '<section style="max-width:460px;margin:8vh auto 0;display:flex;flex-direction:column;gap:18px">'+img+'<h1 style="font-size:2.6rem">Anmelden</h1>'
    +'<p style="color:var(--muted);margin:0">Bitte melden Sie sich mit Ihrem Konto an, um die Maschinendaten zu sehen. Mitarbeiter und Gäste öffnen dazu den Link oder scannen den QR-Code und melden sich einmal an.</p>'
-   +'<div class="note">Sie sind schon angemeldet und sehen diese Meldung trotzdem? Dann wurde Ihnen der Zugang noch nicht freigegeben. Bitte wenden Sie sich an '+esc(FIRMA.name)+'.</div>'
-   +'<div><button class="btn" type="button" id="relogin">Erneut prüfen</button></div></section>';
+   +'<div class="note">Sie sind schon angemeldet und sehen diese Meldung trotzdem? Öffnen Sie den Link bitte direkt im Browser-Tab statt in einer Vorschau. Hilft das nicht, wurde Ihnen der Zugang noch nicht freigegeben. Bitte wenden Sie sich an '+esc(FIRMA.name)+'.</div>'
+   +'<div><button class="btn" type="button" id="relogin">Erneut prüfen</button></div>'+(diag?'<div class="label" style="text-transform:none;letter-spacing:0;word-break:break-word">'+esc(diag)+'</div>':'')+'</section>';
 }
 function homeView(){
   return '<section class="hero"><div style="display:flex;flex-direction:column;gap:18px"><span class="label">'+esc(FIRMA.name)+'</span><h1>Willkommen'+(myName?', '+esc(myName):'')+'</h1><p>Maschine per QR-Code scannen oder hier über Kennzeichen, Inventar-, Geräte- oder Seriennummer suchen.</p></div>'
    +'<div class="facts"><div><span class="label">Telefon</span><span class="mono">'+esc(FIRMA.tel)+'</span></div><div><span class="label">E-Mail</span><span class="mono">'+esc(FIRMA.mail)+'</span></div><div><span class="label">Öffnungszeiten</span><span>'+esc(FIRMA.zeiten)+'</span></div><div><span class="label">Adresse</span><span>'+esc(FIRMA.adresse)+'</span></div></div></section>'
    +(staffOk?'<a class="card" href="#uebersicht" style="padding:22px;gap:6px;border-color:var(--ink)"><h2>Werkstatt-Übersicht</h2><span>Alle Maschinen, Status, Fristen und letzte Einträge.</span></a>':'')
+   +'<details class="note"><summary>Meine Sicherheitsnummer ändern</summary><form id="pwform" style="border:0;padding:12px 0 0" novalidate><div class="field"><label for="pw-new">Neue Sicherheitsnummer (6 bis 12 Ziffern)</label><input id="pw-new" type="password" inputmode="numeric" autocomplete="off" maxlength="12"></div><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button class="btn" type="submit">Nummer ändern</button><span class="msg" id="pw-msg" role="status"></span></div></form></details>'
    +'<section style="display:flex;flex-direction:column;gap:12px"><h2>Maschine finden</h2><form id="sform" class="tools" style="flex-wrap:nowrap"><input id="sq" type="search" placeholder="Kennzeichen, Inventar-, Geräte- oder Seriennummer" aria-label="Maschine suchen" autocomplete="off"><button class="btn" type="submit">Suchen</button></form><div id="sres" class="grid"></div></section>';
 }
 
@@ -297,7 +350,7 @@ function logHtml(l,withName){
    +((l.chk&&flagsOf(l.chk).length)?'<div class="flag">Auffällig: '+flagsOf(l.chk).map(esc).join(" · ")+'</div>':'')
    +(l.chk?'<details><summary>Alle Prüfpunkte anzeigen</summary><div class="kv">'+Object.keys(l.chk).map(function(k){return '<div><b>'+esc(chkLabel(k))+'</b>'+esc(l.chk[k])+'</div>'}).join("")+'</div></details>':'')
    +(l.notes?'<div>'+esc(l.notes)+'</div>':'')
-   +((l.photos&&l.photos.length)?'<div class="photos">'+l.photos.map(function(id){return '<a href="/_blob/'+esc(id)+'" target="_blank" rel="noopener"><img loading="lazy" alt="Foto" src="/_blob/'+esc(id)+'"></a>'}).join("")+'</div>':'')
+   +((l.photos&&l.photos.length)?'<div class="photos">'+l.photos.map(function(id){return '<a data-fid="'+esc(id)+'" target="_blank" rel="noopener"><img loading="lazy" alt="Foto" data-fid="'+esc(id)+'"></a>'}).join("")+'</div>':'')
    +(l.sig?'<div><span class="label">Unterschrift</span><br><img class="sigimg" alt="Unterschrift" src="'+esc(l.sig)+'"></div>':'')+'</div>';
 }
 
@@ -376,7 +429,7 @@ function bindMachine(id){
     files.forEach(function(f){draft.busy++;msg.textContent="Foto wird hochgeladen …";
       shrink(f).then(function(b){return assets.upload(b)}).then(function(r){draft.photos.push(r.id);drawPh()}).catch(function(e){msg.textContent="Foto konnte nicht gespeichert werden: "+(e&&e.message||"Fehler")}).then(function(){draft.busy--;if(!draft.busy&&msg.textContent.indexOf("wird")>0)msg.textContent=""})});
   };
-  function drawPh(){ph.innerHTML=draft.photos.map(function(i){return '<img alt="Foto" src="/_blob/'+esc(i)+'">'}).join("")}
+  function drawPh(){ph.innerHTML=draft.photos.map(function(i){return '<img alt="Foto" data-fid="'+esc(i)+'">'}).join("")}
   // Unterschrift
   var cv=document.getElementById("sig"),cx=cv.getContext("2d"),down=false;
   cx.lineWidth=4;cx.lineCap="round";cx.strokeStyle="#111";
@@ -413,7 +466,7 @@ function bindMachine(id){
 function shrink(file){
   return new Promise(function(res,rej){
     var url=URL.createObjectURL(file),im=new Image();
-    im.onload=function(){var s=Math.min(1,1600/Math.max(im.width,im.height)),c=document.createElement("canvas");c.width=Math.round(im.width*s);c.height=Math.round(im.height*s);c.getContext("2d").drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(url);c.toBlob(function(b){b?res(b):rej(new Error("Bild nicht lesbar"))},"image/jpeg",0.82)};
+    im.onload=function(){var s=Math.min(1,1280/Math.max(im.width,im.height)),c=document.createElement("canvas");c.width=Math.round(im.width*s);c.height=Math.round(im.height*s);c.getContext("2d").drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(url);c.toBlob(function(b){b?res(b):rej(new Error("Bild nicht lesbar"))},"image/jpeg",0.7)};
     im.onerror=function(){URL.revokeObjectURL(url);rej(new Error("Bild nicht lesbar"))};
     im.src=url;
   });
@@ -435,12 +488,16 @@ function syncLater(id){setTimeout(function(){syncGuest(id)},1500)}
 function findMachines(q){var n=function(v){return String(v||"").toLowerCase().replace(/[\s\-]/g,"")};q=n(q);if(!q)return [];
   return Object.keys(gdocs).map(function(k){return gdocs[k]}).filter(function(g){return [g.kennz,g.inv,g.gn,g.sn,g.name].some(function(v){return n(v).indexOf(q)>=0})})}
 function bindStart(){
+  var pwf=document.getElementById("pwform");
+  if(pwf)pwf.onsubmit=function(e){e.preventDefault();var m=document.getElementById("pw-msg"),n=document.getElementById("pw-new").value.trim();
+    if(!okPin(n)){m.textContent="Die Nummer muss aus 6 bis 12 Ziffern bestehen.";return}
+    updatePassword(auth.currentUser,n).then(function(){m.textContent="Nummer geändert.";document.getElementById("pw-new").value=""}).catch(function(err){m.textContent=err&&err.code==="auth/requires-recent-login"?"Bitte abmelden, neu anmelden und dann erneut versuchen.":fbErr(err)})};
   var f=document.getElementById("sform");if(!f)return;
   f.onsubmit=function(e){e.preventDefault();showFound()};
   document.getElementById("sq").oninput=showFound;
 }
 function showFound(){
-  var q=document.getElementById("sq").value,out=document.getElementById("sres");if(!out)return;
+  var qe=document.getElementById("sq"),out=document.getElementById("sres");if(!qe||!out)return;var q=qe.value;
   if(!db){out.innerHTML='<div class="note">Zum Suchen bitte in Claude anmelden.</div>';return}
   if(!q.trim()){out.innerHTML="";return}
   var r=findMachines(q);
@@ -468,105 +525,169 @@ function gView(id){
      +(a.notes?'<div><span class="label">Vermerke</span><br>'+esc(a.notes)+'</div>':'')
      +'<div><span class="label">Zubehör und Dokumente</span><div class="kv" style="margin-top:6px">'+Object.keys(a.zub||{}).map(function(k){return '<div><b>'+esc(k)+'</b>'+esc(a.zub[k])+'</div>'}).join("")+'</div></div></section>';
   }
-  if(g.files&&g.files.length)html+='<section class="log"><h3>Unterlagen</h3>'+g.files.map(function(f){return '<div class="meta"><span class="pill">'+esc(f.type)+'</span><a href="/_blob/'+esc(f.file)+'" target="_blank" rel="noopener">'+esc(f.title)+' öffnen</a></div>'}).join("")+'</section>';
+  if(g.files&&g.files.length)html+='<section class="log"><h3>Unterlagen</h3>'+g.files.map(function(f){return '<div class="meta"><span class="pill">'+esc(f.type)+'</span><a data-fid="'+esc(f.file)+'" target="_blank" rel="noopener">'+esc(f.title)+' öffnen</a></div>'}).join("")+'</section>';
   html+='<section class="log"><h3>Kontakt</h3><div class="kv"><div><b>Ansprechpartner</b>'+esc(FIRMA.name)+'</div><div><b>Telefon</b><span class="mono">'+esc(FIRMA.tel)+'</span></div><div><b>Notfall</b><span class="mono">'+esc(FIRMA.notfall)+'</span></div></div></section>';
   return html;
 }
 
-// ---- Mitarbeiter-Anmeldung mit Vorname und Sicherheitsnummer ----
+// ---- Mitarbeiter-Anmeldung (Firebase) ----
+var EMAIL_DOMAIN="staff.ve-log.de", settingUp=false, loginMsg="", anonAsked=false, anonErr="";
 function vorname(n){return String(n||"").trim().split(/\s+/)[0]}
 function normV(n){return slug(vorname(n))}
+function emailOf(id){return id+"@"+EMAIL_DOMAIN}
+function okPin(p){return /^[0-9]{6,12}$/.test(p)}
+function fbErr(e){var c=(e&&e.code)||"";
+  if(c==="auth/email-already-in-use")return "Dieser Mitarbeiter hat schon ein Konto.";
+  if(c==="auth/weak-password")return "Die Sicherheitsnummer ist zu kurz (mindestens 6 Ziffern).";
+  if(c==="auth/operation-not-allowed")return "In Firebase ist diese Anmeldeart noch nicht aktiviert (Authentication, Anmeldemethode).";
+  if(c==="permission-denied")return "Keine Berechtigung. Sind die Firestore-Regeln eingefügt und veröffentlicht?";
+  if(c==="auth/network-request-failed")return "Keine Verbindung zu Firebase.";
+  if(c==="auth/too-many-requests")return "Zu viele Versuche. Bitte später nochmal versuchen.";
+  if(c==="auth/unauthorized-domain")return "Diese Webadresse ist in Firebase nicht freigegeben (Authentication, Einstellungen, Autorisierte Domains).";
+  return (e&&e.message)||"Fehler"}
+function ensureAnon(){if(anonAsked)return;anonAsked=true;signInAnonymously(auth).catch(function(e){anonErr="Gast-Zugang nicht möglich: "+fbErr(e);render()})}
+
 function anmeldenView(){
-  var seen={},opts="";Object.keys(staffList).forEach(function(k){var st=staffList[k];if(st.active&&!seen[normV(st.name)]){seen[normV(st.name)]=1;opts+='<option value="'+esc(vorname(st.name))+'">'}});
   return '<section style="max-width:460px;margin:4vh auto 0;display:flex;flex-direction:column;gap:18px"><a href="#">← Zurück</a><h1 style="font-size:2.4rem">Mitarbeiter-Anmeldung</h1>'
-   +'<form id="stf" novalidate><div class="field"><label for="s-name">Vorname</label><input id="s-name" autocomplete="off" autocapitalize="words" list="s-names"><datalist id="s-names">'+opts+'</datalist></div>'
+   +'<form id="stf" novalidate><div class="field"><label for="s-name">Vorname</label><input id="s-name" autocomplete="off" autocapitalize="words"></div>'
    +'<div class="field"><label for="s-pin">Sicherheitsnummer</label><input id="s-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="12"></div>'
-   +'<button class="btn" type="submit">Anmelden</button><div class="msg" id="s-msg" role="status"></div></form>'
-   +(adminOk?'<div class="note">Noch keine Mitarbeiter angelegt? <a href="#mitarbeiter">Mitarbeiter verwalten</a></div>':'')+'</section>';
+   +'<button class="btn" type="submit">Anmelden</button><div class="msg" id="s-msg" role="status">'+esc(loginMsg)+'</div></form>'
+   +'<a href="#einrichtung" class="label" style="text-transform:none;letter-spacing:0">Erste Einrichtung (nur beim allerersten Start)</a></section>';
 }
 function bindAnmelden(){
+  loginMsg="";
   document.getElementById("stf").onsubmit=function(e){
     e.preventDefault();
     var msg=document.getElementById("s-msg"),name=document.getElementById("s-name").value.trim(),pin=document.getElementById("s-pin").value.trim();
     if(Date.now()<lockUntil){msg.textContent="Zu viele Versuche. Bitte kurz warten.";return}
-    if(!loaded.s){msg.textContent="Mitarbeiterliste lädt noch. Bitte gleich nochmal versuchen.";return}
     if(!name||!pin){msg.textContent="Bitte Vorname und Sicherheitsnummer eingeben.";return}
     var fail=function(){fails++;if(fails>=5){lockUntil=Date.now()+30000;fails=0;msg.textContent="Zu viele Versuche. Bitte 30 Sekunden warten."}else msg.textContent="Vorname oder Sicherheitsnummer stimmt nicht."};
-    var v=normV(name);
-    var cands=Object.keys(staffList).filter(function(k){return staffList[k].active&&normV(staffList[k].name)===v});
-    if(!cands.length){fail();return}
-    Promise.all(cands.map(function(k){return sha(k+":"+pin)})).then(function(hs){
-      var hit=null;cands.forEach(function(k,i){if(!hit&&hs[i]===staffList[k].pinHash)hit=staffList[k]});
-      if(!hit){fail();return}
-      fails=0;staffSession=hit.name;myName=hit.name;saveSession(hit.name);
-      var t=nextHash||"home";nextHash="home";location.hash=t;render();
-    }).catch(function(){msg.textContent="Anmeldung hier nicht möglich (Verschlüsselung nicht verfügbar)."});
+    msg.textContent="Anmeldung läuft …";
+    getDoc(fdoc(fs,"firstnames",normV(name))).then(function(sn){
+      var ids=(sn.exists()&&sn.data().ids)||[];
+      if(!ids.length){fail();return}
+      var i=0;
+      (function next(){
+        if(i>=ids.length){fail();return}
+        signInWithEmailAndPassword(auth,emailOf(ids[i]),pin).then(function(){fails=0;msg.textContent=""}).catch(function(err){
+          var c=err&&err.code;if(c==="auth/network-request-failed"||c==="auth/too-many-requests"||c==="auth/operation-not-allowed"){msg.textContent=fbErr(err);return}
+          i++;next()});
+      })();
+    }).catch(function(err){msg.textContent=fbErr(err)});
+  };
+}
+function einrView(){
+  return '<section style="max-width:460px;margin:4vh auto 0;display:flex;flex-direction:column;gap:18px"><a href="#anmelden">← Zurück</a><h1 style="font-size:2.4rem">Erste Einrichtung</h1>'
+   +'<p style="color:var(--muted);margin:0">Legt den ersten Administrator an. Das geht nur einmal. Bitte sofort nach dem Veröffentlichen der Firestore-Regeln machen.</p><div id="einr-state"></div>'
+   +'<form id="einrf" novalidate hidden><div class="field"><label for="e-name">Vollständiger Name</label><input id="e-name" autocomplete="off" placeholder="Vorname Nachname"></div><div class="field"><label for="e-pin">Sicherheitsnummer (6 bis 12 Ziffern)</label><input id="e-pin" type="password" inputmode="numeric" autocomplete="off" maxlength="12"></div><button class="btn" type="submit">Administrator anlegen</button><div class="msg" id="e-msg" role="status"></div></form></section>';
+}
+function bindEinr(){
+  var st=document.getElementById("einr-state"),f=document.getElementById("einrf");
+  getDoc(fdoc(fs,"config","setup")).then(function(sn){
+    if(sn.exists())st.innerHTML='<div class="note">Die Einrichtung ist schon erfolgt. Bitte melden Sie sich an.</div>';else f.hidden=false;
+  }).catch(function(err){st.innerHTML='<div class="note">'+esc(fbErr(err))+'</div>'});
+  f.onsubmit=function(e){e.preventDefault();
+    var m=document.getElementById("e-msg"),name=document.getElementById("e-name").value.trim().replace(/\s+/g," "),pin=document.getElementById("e-pin").value.trim();
+    if(name.indexOf(" ")<0){m.textContent="Bitte Vor- und Nachnamen eintragen.";return}
+    if(!okPin(pin)){m.textContent="Die Sicherheitsnummer muss aus 6 bis 12 Ziffern bestehen.";return}
+    var id=slug(name);if(!id){m.textContent="Bitte einen gültigen Namen eintragen.";return}
+    m.textContent="Wird angelegt …";settingUp=true;
+    var commit=function(cred){var b=writeBatch(fs),uid=cred.user.uid;
+      b.set(fdoc(fs,"staff",uid),{name:name,id:id,role:"admin",active:true,created:Date.now()});
+      b.set(fdoc(fs,"firstnames",normV(name)),{ids:arrayUnion(id)},{merge:true});
+      b.set(fdoc(fs,"config","setup"),{by:uid,ts:Date.now()});
+      return b.commit()};
+    createUserWithEmailAndPassword(auth,emailOf(id),pin).catch(function(err){
+      if(err&&err.code==="auth/email-already-in-use")return signInWithEmailAndPassword(auth,emailOf(id),pin);throw err}).then(commit)
+     .then(function(){settingUp=false;nextHash="home";applyUser(auth.currentUser)})
+     .catch(function(err){settingUp=false;m.textContent=fbErr(err)});
   };
 }
 function mitView(){
-  var rows=Object.keys(staffList).map(function(k){return staffList[k]}).sort(function(a,b){return a.name.localeCompare(b.name)});
-  return '<h2>Mitarbeiter und Sicherheitsnummern</h2><div class="note">Hier legen Sie den vollen Namen und die Sicherheitsnummer jedes Mitarbeiters fest. Bei der Anmeldung geben Mitarbeiter nur ihren Vorname und die Nummer ein. Die Nummer ist danach nicht mehr einsehbar, nur ersetzbar.</div>'
-   +'<form id="addstaff" novalidate><h3>Mitarbeiter anlegen</h3><div class="two"><div class="field"><label for="a-name">Vollständiger Name</label><input id="a-name" autocomplete="off" placeholder="Vorname Nachname"></div><div class="field"><label for="a-pin">Sicherheitsnummer (4 bis 12 Ziffern)</label><input id="a-pin" inputmode="numeric" autocomplete="off" maxlength="12"></div></div><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button class="btn" type="submit">Mitarbeiter anlegen</button><span class="msg" id="a-msg" role="status"></span></div></form>'
-   +'<div style="display:flex;flex-direction:column;gap:10px">'+(rows.length?rows.map(function(st){var id=slug(st.name);return '<div class="log"><div class="meta"><b>'+esc(st.name)+'</b>'+(st.role==="admin"?'<span class="pill">Admin</span>':'')+(st.active?'<span class="pill s-verfuegbar">Aktiv</span>':'<span class="pill s-werkstatt">Gesperrt</span>')+'</div><div class="meta"><input id="np-'+esc(id)+'" inputmode="numeric" maxlength="12" placeholder="Neue Nummer" aria-label="Neue Sicherheitsnummer für '+esc(st.name)+'" style="width:160px;min-height:40px;padding:6px 10px"><button class="btn ghost" type="button" data-act="pin" data-id="'+esc(id)+'" style="min-height:40px;padding:6px 12px">Nummer ändern</button><button class="btn ghost" type="button" data-act="tog" data-id="'+esc(id)+'" style="min-height:40px;padding:6px 12px">'+(st.active?'Sperren':'Entsperren')+'</button><button class="btn ghost" type="button" data-act="del" data-id="'+esc(id)+'" style="min-height:40px;padding:6px 12px">Löschen</button></div><div class="msg" id="rm-'+esc(id)+'" role="status"></div></div>'}).join(""):'<div class="note">Noch keine Mitarbeiter angelegt.</div>')+'</div>';
+  var keys=Object.keys(staffList).sort(function(a,b){return staffList[a].name.localeCompare(staffList[b].name)});
+  return '<h2>Mitarbeiter und Sicherheitsnummern</h2><div class="note">Hier legen Sie den vollen Namen und die Sicherheitsnummer jedes Mitarbeiters fest. Bei der Anmeldung geben Mitarbeiter nur ihren Vornamen und die Nummer ein. Die Nummer ist danach nicht mehr einsehbar. Jeder Mitarbeiter kann sie unter „Start“ selbst ändern.</div>'
+   +'<form id="addstaff" novalidate><h3>Mitarbeiter anlegen</h3><div class="two"><div class="field"><label for="a-name">Vollständiger Name</label><input id="a-name" autocomplete="off" placeholder="Vorname Nachname"></div><div class="field"><label for="a-pin">Sicherheitsnummer (6 bis 12 Ziffern)</label><input id="a-pin" inputmode="numeric" autocomplete="off" maxlength="12"></div><div class="field"><label for="a-role">Rolle</label><select id="a-role"><option value="staff">Mitarbeiter</option><option value="admin">Administrator</option></select></div></div><div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap"><button class="btn" type="submit">Mitarbeiter anlegen</button><span class="msg" id="a-msg" role="status"></span></div></form>'
+   +'<div style="display:flex;flex-direction:column;gap:10px">'+(keys.length?keys.map(function(k){var st=staffList[k];return '<div class="log"><div class="meta"><b>'+esc(st.name)+'</b>'+(st.role==="admin"?'<span class="pill">Admin</span>':'')+(st.active?'<span class="pill s-verfuegbar">Aktiv</span>':'<span class="pill s-werkstatt">Gesperrt</span>')+'</div>'+(fbUser&&k===fbUser.uid?'<div class="label">Das sind Sie</div>':'<div class="meta"><button class="btn ghost" type="button" data-act="tog" data-id="'+esc(k)+'" style="min-height:40px;padding:6px 12px">'+(st.active?'Sperren':'Entsperren')+'</button><button class="btn ghost" type="button" data-act="del" data-id="'+esc(k)+'" style="min-height:40px;padding:6px 12px">Löschen</button></div>')+'</div>'}).join(""):'<div class="note">Noch keine Mitarbeiter.</div>')+'</div>';
 }
 function bindMit(){
-  var col=db.collection("staff"),okPin=function(p){return /^[0-9]{4,12}$/.test(p)};
   document.getElementById("addstaff").onsubmit=function(e){e.preventDefault();
-    var m=document.getElementById("a-msg"),name=document.getElementById("a-name").value.trim().replace(/\s+/g," "),pin=document.getElementById("a-pin").value.trim();
+    var m=document.getElementById("a-msg"),name=document.getElementById("a-name").value.trim().replace(/\s+/g," "),pin=document.getElementById("a-pin").value.trim(),role=document.getElementById("a-role").value;
     if(name.indexOf(" ")<0){m.textContent="Bitte Vor- und Nachnamen eintragen.";return}
-    if(!okPin(pin)){m.textContent="Die Sicherheitsnummer muss aus 4 bis 12 Ziffern bestehen.";return}
+    if(!okPin(pin)){m.textContent="Die Sicherheitsnummer muss aus 6 bis 12 Ziffern bestehen.";return}
     var id=slug(name);if(!id){m.textContent="Bitte einen gültigen Namen eintragen.";return}
-    if(staffList[id]){m.textContent="Diesen Mitarbeiter gibt es schon.";return}
-    sha(id+":"+pin).then(function(h){return col.doc(id).set({name:name,pinHash:h,active:true,created:Date.now()})}).then(function(){document.getElementById("a-name").value="";document.getElementById("a-pin").value="";m.textContent="Angelegt. Anmeldung mit Vorname „"+vorname(name)+"“."}).catch(function(err){m.textContent="Speichern nicht möglich: "+(err&&err.message||"Fehler")});
+    m.textContent="Wird angelegt …";
+    if(!app2)app2=initializeApp(FIREBASE_CONFIG,"sec");
+    var a2=getAuth(app2);
+    createUserWithEmailAndPassword(a2,emailOf(id),pin).then(function(cred){var uid=cred.user.uid;return signOut(a2).then(function(){return uid})})
+     .then(function(uid){var b=writeBatch(fs);
+        b.set(fdoc(fs,"staff",uid),{name:name,id:id,role:role,active:true,created:Date.now()});
+        b.set(fdoc(fs,"firstnames",normV(name)),{ids:arrayUnion(id)},{merge:true});
+        return b.commit()})
+     .then(function(){document.getElementById("a-name").value="";document.getElementById("a-pin").value="";m.textContent="Angelegt. Anmeldung mit Vorname „"+vorname(name)+"“."})
+     .catch(function(err){m.textContent=fbErr(err)});
   };
-  document.getElementById("app").onclick=function(e){var b=e.target.closest("[data-act]");if(!b)return;var id=b.dataset.id,st=staffList[id];if(!st)return;
-    var rm=document.getElementById("rm-"+id);
-    if(b.dataset.act==="pin"){var pin=document.getElementById("np-"+id).value.trim();if(!okPin(pin)){rm.textContent="Die Nummer muss aus 4 bis 12 Ziffern bestehen.";return}
-      sha(id+":"+pin).then(function(h){return col.doc(id).update({pinHash:h})}).then(function(){document.getElementById("np-"+id).value="";rm.textContent="Nummer geändert."}).catch(function(){rm.textContent="Ändern nicht möglich."})}
-    else if(b.dataset.act==="tog"){col.doc(id).update({active:!st.active}).catch(function(){})}
-    else if(b.dataset.act==="del"){if(b.dataset.arm!=="1"){b.dataset.arm="1";b.textContent="Wirklich löschen?";return}col.doc(id).delete().catch(function(){})}};
+  document.getElementById("app").onclick=function(e){var b=e.target.closest("[data-act]");if(!b)return;var k=b.dataset.id,st=staffList[k];if(!st)return;
+    if(b.dataset.act==="tog"){updateDoc(fdoc(fs,"staff",k),{active:!st.active}).catch(function(){})}
+    else if(b.dataset.act==="del"){if(b.dataset.arm!=="1"){b.dataset.arm="1";b.textContent="Wirklich löschen?";return}
+      var bt=writeBatch(fs);bt.delete(fdoc(fs,"staff",k));bt.set(fdoc(fs,"firstnames",normV(st.name)),{ids:arrayRemove(st.id)},{merge:true});bt.commit().catch(function(){})}};
 }
 
 // ---- Start ----
 var myName="";
 render();
 window.addEventListener("hashchange",function(){render();window.scrollTo(0,0)});
-(async function(){
-  try{assets=window.claude?await window.claude.use("assets"):null}catch(e){assets=null}
-  try{
-    var user=window.claude?await window.claude.use("user"):null;
-    if(user){try{var me=await user.me();uid=me&&me.id;if(user.profiles&&uid){var p=await user.profiles([uid]);myName=(p[uid]&&p[uid].name)||""}}catch(e){}}
-    db=window.claude?await window.claude.use("db"):null;
-  }catch(e){db=null}
-  authState=db?"in":"out";
-  staffSession=loadSession();if(staffSession)myName=staffSession;
-  if(db){try{var u2=window.claude?await window.claude.use("user"):null;if(u2&&u2.can){var cw=await u2.can("data.write");staffOk=cw!==false}}catch(e){}}
-  if(db){try{var u3=await window.claude.use("user");adminOk=!!(u3&&await u3.canEdit())}catch(e){adminOk=false}}
-  document.getElementById("n-out").onclick=function(e){e.preventDefault();staffSession=null;saveSession(null);myName="";location.hash="";render()};
-  render();
-  if(!db)return;
-  var t=setTimeout(function(){if(!loaded.m){loadErr="Die Daten konnten nicht geladen werden. Bitte Seite neu laden.";render()}},10000);
-  db.collection("machines").onSnapshot(function(s){
-    clearTimeout(t);machines={};s.docs.forEach(function(d){var x=d.data();x.id=d.id;machines[d.id]=x});loaded.m=true;loadErr="";
-    var r=route();if(r.v==="ueb"){if(document.getElementById("tb"))fillTable();else render()}else if(r.v==="m"){var a=document.getElementById("app");if(a.dataset.view==="m:"+r.id&&document.getElementById("logform"))updateMachineDynamic(r.id);else render()}else render();
-  },function(e){loadErr="Kein Zugriff auf die Maschinendaten ("+(e&&e.message||"Fehler")+").";render()});
-  db.collection("staff").onSnapshot(function(s){
-    staffList={};s.docs.forEach(function(d){staffList[d.id]=d.data()});loaded.s=true;
-    var r=route();if(r.v==="mit"&&adminOk&&document.getElementById("addstaff")&&!document.getElementById("a-name").value)render();
-  },function(){loaded.s=true});
-  db.collection("guest").onSnapshot(function(s){
+
+function resetData(){machines={};logs=[];docs=[];gdocs={};staffList={};loaded={m:false,l:false,g:false,s:false};loadErr=""}
+function unsubAll(){unsubs.forEach(function(u){try{u()}catch(e){}});unsubs=[]}
+function subscribeGuest(){
+  unsubs.push(db.collection("guest").onSnapshot(function(s){
     gdocs={};s.docs.forEach(function(d){gdocs[d.id]=d.data()});loaded.g=true;
     var r=route();if(r.v==="q"||r.v==="g")render();else if(r.v==="home"||r.v==="suche")showFound();
-  },function(){loaded.g=true;var r=route();if(r.v==="q"||r.v==="g")render()});
-  db.collection("docs").onSnapshot(function(s){
+  },function(){loaded.g=true;var r=route();if(r.v==="q"||r.v==="g")render()}));
+}
+function subscribeStaff(){
+  var t=setTimeout(function(){if(!loaded.m){loadErr="Die Daten konnten nicht geladen werden. Bitte Seite neu laden.";render()}},10000);
+  unsubs.push(db.collection("machines").onSnapshot(function(s){
+    clearTimeout(t);machines={};s.docs.forEach(function(d){var x=d.data();x.id=d.id;machines[d.id]=x});loaded.m=true;loadErr="";
+    var r=route();if(r.v==="ueb"){if(document.getElementById("tb"))fillTable();else render()}else if(r.v==="m"){var a=document.getElementById("app");if(a.dataset.view==="m:"+r.id&&document.getElementById("logform"))updateMachineDynamic(r.id);else render()}else render();
+  },function(e){loadErr="Kein Zugriff auf die Maschinendaten ("+fbErr(e)+").";render()}));
+  unsubs.push(db.collection("staff").onSnapshot(function(s){
+    staffList={};s.docs.forEach(function(d){staffList[d.id]=d.data()});loaded.s=true;
+    var r=route();if(r.v==="mit"&&adminOk&&document.getElementById("addstaff")&&!document.getElementById("a-name").value&&!document.getElementById("a-pin").value)render();
+  },function(){loaded.s=true}));
+  unsubs.push(db.collection("docs").onSnapshot(function(s){
     docs=s.docs.map(function(d){return d.data()});
     var r=route();if(r.v==="ueb")fillTable();else if(r.v==="m")fillDocs(r.id);
-  },function(){});
-  db.collection("logs").onSnapshot(function(s){
+  },function(){}));
+  unsubs.push(db.collection("logs").onSnapshot(function(s){
     logs=s.docs.map(function(d){return d.data()}).sort(function(a,b){return b.ts-a.ts});loaded.l=true;
     var r=route();if(r.v==="ueb")fillTable();else if(r.v==="m")updateMachineDynamic(r.id);
-  },function(){});
-})();
+  },function(){}));
+}
+function applyUser(user){
+  unsubAll();resetData();fbUser=user;staffSession=null;adminOk=false;myName="";
+  var finish=function(){
+    authState="in";
+    var r=route();
+    if(staffSession&&r.v==="anmelden"){var t=nextHash||"home";nextHash="home";if(location.hash.replace(/^#/,"")!==t){location.hash=t;return}}
+    render();
+  };
+  if(!user){finish();return}
+  subscribeGuest();
+  if(user.isAnonymous){finish();return}
+  getDoc(fdoc(fs,"staff",user.uid)).then(function(sn){
+    var d=sn.exists()?sn.data():null;
+    if(d&&d.active){staffSession=d.name;myName=d.name;adminOk=d.role==="admin";subscribeStaff();finish()}
+    else{loginMsg=d?"Dieses Konto ist gesperrt.":"Für dieses Konto ist kein Mitarbeiter angelegt.";signOut(auth)}
+  }).catch(function(err){loginMsg=fbErr(err);signOut(auth)});
+}
+document.getElementById("n-out").onclick=function(e){e.preventDefault();signOut(auth).then(function(){location.hash=""})};
+try{
+  fbApp=initializeApp(FIREBASE_CONFIG);auth=getAuth(fbApp);fs=getFirestore(fbApp);
+  db=makeDb();assets=makeAssets();
+  onAuthStateChanged(auth,function(user){if(settingUp)return;applyUser(user)});
+}catch(e){authState="out";diag="Firebase konnte nicht gestartet werden: "+((e&&e.message)||e);render()}
+
 </script>
 
 </body>

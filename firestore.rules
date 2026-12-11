@@ -1,0 +1,71 @@
+// VE-Log – kompatible Regeln für die aktuell hochgeladene Browser-App.
+// Vor Produktivbetrieb bitte SECURITY_AND_LIMITATIONS.md lesen und Regeln im Emulator testen.
+// Diese Regeln sind NICHT als abschließende Sicherheitsfreigabe zu verstehen.
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- Hilfsfunktionen ----
+    function signedIn() { return request.auth != null; }
+    function isPassword() {
+      return signedIn() && request.auth.token.firebase.sign_in_provider == 'password';
+    }
+    function staffRef() {
+      return /databases/$(database)/documents/staff/$(request.auth.uid);
+    }
+    // Mitarbeiter = Konto mit E-Mail/Passwort UND aktivem Eintrag in "staff"
+    function isStaff() {
+      return isPassword() && exists(staffRef()) && get(staffRef()).data.active == true;
+    }
+    function isAdmin() {
+      return isStaff() && get(staffRef()).data.role == 'admin';
+    }
+    function setupDone() {
+      return exists(/databases/$(database)/documents/config/setup);
+    }
+
+    // ---- Werkstatt-Daten: nur Mitarbeiter ----
+    match /machines/{id} { allow read, write: if isStaff(); }
+    match /logs/{id}     { allow read, write: if isStaff(); }
+    match /docs/{id}     { allow read, write: if isStaff(); }
+
+    // ---- Gast-Daten: jeder Angemeldete (auch anonyme Gäste) darf lesen, nur Mitarbeiter schreiben ----
+    match /guest/{id} {
+      allow read: if signedIn();
+      allow write: if isStaff();
+    }
+
+    // ---- Fotos und Dokumente ----
+    // Einzelne Datei lesen darf jeder Angemeldete (die Datei-ID ist nicht erratbar).
+    // Alle Dateien auflisten oder ändern dürfen nur Mitarbeiter.
+    match /files/{id} {
+      allow get: if signedIn();
+      allow list: if isStaff();
+      allow create, update, delete: if isStaff();
+    }
+
+    // ---- Mitarbeiter ----
+    match /staff/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff());
+      // Ersteinrichtung: der allererste Administrator darf sich selbst anlegen
+      allow create: if isAdmin()
+        || (isPassword() && request.auth.uid == uid
+            && request.resource.data.role == 'admin' && !setupDone());
+      allow update, delete: if isAdmin();
+    }
+
+    // Vorname -> Liste der Konten (für die Anmeldung nur mit Vorname, vor der Anmeldung lesbar)
+    match /firstnames/{name} {
+      allow read: if true;
+      allow write: if isAdmin() || (isPassword() && !setupDone());
+    }
+
+    // Markiert, dass die Ersteinrichtung erledigt ist
+    match /config/{docId} {
+      allow read: if true;
+      allow create: if docId == 'setup' && isPassword() && !setupDone();
+      allow update, delete: if false;
+    }
+  }
+}
